@@ -223,8 +223,10 @@ module controller import cvw::*; #(parameter cvw_t P) (
     assign CMOFunctD = 1'b1; // don't bother to check fields for CMO instructions
     assign AFunctD = 1'b1; // don't bother to check fields for atomics
     assign AMOFunctD = 1'b1; // don't bother to check Funct7 for AMO operations
-    assign RWFunctD = 1'b1; // don't bother to check fields for RW instructions
-    assign MWFunctD = 1'b1; // don't bother to check fields for MW instructions
+    // assign RWFunctD = 1'b1; // don't bother to check fields for RW instructions
+    // assign MWFunctD = 1'b1; // don't bother to check fields for MW instructions
+    assign RWFunctD = RFunctD; // don't bother to check fields for RW instructions
+    assign MWFunctD = MFunctD; // don't bother to check fields for MW instructions
     assign SFunctD = 1'b1; // don't bother to check Funct3 for stores
     assign BFunctD = 1'b1; // don't bother to check Funct3 for branches
     assign JRFunctD = 1'b1; // don't bother to check Funct3 for jalrs
