@@ -7,7 +7,7 @@
 # Write through a temporary file, so that a simulation running the same ELF in parallel never reads
 # a partly written file
 %.memfile: %
-	elf2hex $< $@.$$$$ && mv $@.$$$$ $@
+	elf2hex $< $@.tmp && mv $@.tmp $@
 
 # The label maps list the ELF's symbols; regenerate them when the extraction script changes.  The
 # testbench asks for the .addr map, so it is moved into place last: a parallel simulation that finds
