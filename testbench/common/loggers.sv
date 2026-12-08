@@ -36,7 +36,7 @@ module loggers import cvw::*; #(parameter cvw_t P,
   // performance counter logging
   logic        BeginSample;
   logic StartSample, EndSample;
-  if((PrintHPMCounters | BPRED_LOGGER) & P.ZICNTR_SUPPORTED) begin : HPMCSample
+  if (PrintHPMCounters || (BPRED_LOGGER && P.ZICNTR_SUPPORTED)) begin : HPMCSample
     integer           HPMCindex;
     logic             StartSampleFirst;
     logic             StartSampleDelayed, BeginDelayed;
@@ -137,12 +137,49 @@ module loggers import cvw::*; #(parameter cvw_t P,
     assign BeginSample = StartSampleFirst & ~BeginDelayed;
 
 
-    // Count the counter events directly. The hpmcounters only count events that software
-    // has enabled in mhpmevent, and the benchmarks do not enable them.
+    // // Count the counter events directly. The hpmcounters only count events that software
+    // // has enabled in mhpmevent, and the benchmarks do not enable them.
+    // always_ff @(posedge clk)
+    //   for (int i = 0; i < 32; i++)
+    //     if (reset) EventCount[i] <= '0;
+    //     else       EventCount[i] <= EventCount[i] + {63'b0, dut.core.priv.priv.csr.counters.CounterEvent[i]};
+
     always_ff @(posedge clk)
-      for (int i = 0; i < 32; i++)
-        if (reset) EventCount[i] <= '0;
-        else       EventCount[i] <= EventCount[i] + {63'b0, dut.core.priv.priv.csr.counters.CounterEvent[i]};
+      for (int i = 0; i < 32; i++) begin
+        if (reset)
+          EventCount[i] <= '0;
+        else if (i == 0)
+          EventCount[i] <= EventCount[i] + 64'd1;
+        else if (i == 2)
+          EventCount[i] <= EventCount[i] +
+            {63'b0, (dut.core.InstrValidM &
+                    ~dut.core.StallW &
+                    ~dut.core.FlushW)};
+        else
+          EventCount[i] <= EventCount[i];
+      end
+
+
+    // Periodic simulation progress monitor
+    logic [63:0] ProgressCycles;
+
+    always @(negedge clk) begin
+      if (reset) begin
+        ProgressCycles <= '0;
+      end else if (EventCount[0] >= ProgressCycles + 64'd10000000) begin
+        ProgressCycles <= EventCount[0];
+
+        $display(
+          "[PROGRESS] time=%0t cycles=%0d instret=%0d PC=%h valid=%b symbol=%s",
+          $time,
+          EventCount[0],
+          EventCount[2],
+          functionName.functionName.PCM,
+          functionName.functionName.InstrValidM,
+          functionName.functionName.FunctionName
+        );
+      end
+    end
 
     always @(negedge clk) begin
       if(StartSample) begin

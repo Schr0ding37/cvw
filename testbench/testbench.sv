@@ -27,7 +27,7 @@ module testbench;
   /* verilator lint_off WIDTHTRUNC */
   /* verilator lint_off WIDTHEXPAND */
   parameter DEBUG=0;
-  parameter PrintHPMCounters=0;
+  parameter PrintHPMCounters=1;
   parameter BPRED_LOGGER=0;
   parameter I_CACHE_ADDR_LOGGER=0;
   parameter D_CACHE_ADDR_LOGGER=0;
@@ -619,7 +619,7 @@ module testbench;
     loggers (clk, reset, EndTest, memfilename, sim_log_prefix, TEST);
 
   // track the current function or global label
-  if (DEBUG > 0 | ((PrintHPMCounters | BPRED_LOGGER) & P.ZICNTR_SUPPORTED)) begin : functionName
+  if (DEBUG > 0 | PrintHPMCounters | (BPRED_LOGGER & P.ZICNTR_SUPPORTED)) begin : functionName
     functionName #(P) functionName(.reset(reset_ext | TestBenchReset),
             .clk(clk), .ProgramAddrMapFile(ProgramAddrMapFile), .ProgramLabelMapFile(ProgramLabelMapFile));
   end
