@@ -1,0 +1,534 @@
+diff --git a/fesvr/htif.cc b/fesvr/htif.cc
+index ac5d8f54..032ffdf3 100644
+--- a/fesvr/htif.cc
++++ b/fesvr/htif.cc
+@@ -55,7 +55,7 @@ static void handle_signal(int sig)
+
+ htif_t::htif_t()
+   : mem(this), entry(DRAM_BASE), sig_addr(0), sig_len(0),
+-    tohost_addr(0), fromhost_addr(0), stopped(false),
++    tohost_addr(0), fromhost_addr(0), debug_mailbox_addr(0), stopped(false),
+     syscall_proxy(this)
+ {
+   signal(SIGINT, &handle_signal);
+@@ -207,6 +207,11 @@ void htif_t::load_symbols(std::map<std::string, uint64_t>& symbols)
+     fprintf(stderr, "warning: tohost and fromhost symbols not in ELF; can't communicate with target\n");
+   }
+
++  if (symbols.count("debug_mailbox")) {
++    debug_mailbox_addr = symbols["debug_mailbox"];
++  }
++
++
+   for (auto i : symbols) {
+     auto it = addr2symbol.find(i.second);
+     if ( it == addr2symbol.end())
+@@ -330,11 +335,113 @@ int htif_t::run()
+     }
+   }
+
++  bool dump_ok = dump_debug_mailbox();
++
+   stop();
+
++  if (!dump_ok)
++    return 1;
++
+   return exit_code();
+ }
+
++bool htif_t::dump_debug_mailbox()
++{
++  if (debug_mailbox_file.empty())
++    return true;
++
++
++  if (debug_mailbox_addr == 0) {
++    std::cerr << "ERROR: debug_mailbox symbol not found in ELF\n";
++    return false;
++  }
++
++
++  constexpr uint64_t kDebugMagic = 0x44424731ULL;
++  constexpr uint64_t kMaxOutputs = 1000;
++  constexpr uint64_t kOutputOffset = 48;
++
++
++  auto read64 = [this](addr_t offset) {
++    return from_target(mem.read_uint64(debug_mailbox_addr + offset));
++  };
++
++
++  uint64_t magic = read64(0);
++  uint64_t status = read64(8);
++  uint64_t stage = read64(16);
++  uint64_t error_code = read64(24);
++  int64_t top1 = static_cast<int64_t>(read64(32));
++  int64_t output_count = static_cast<int64_t>(read64(40));
++
++
++  if (magic != kDebugMagic) {
++    std::cerr << "ERROR: invalid debug mailbox magic: 0x"
++              << std::hex << magic << std::dec << "\n";
++    return false;
++  }
++
++
++  if (output_count < 0 ||
++      static_cast<uint64_t>(output_count) > kMaxOutputs) {
++    std::cerr << "ERROR: invalid debug mailbox output_count: "
++              << output_count << "\n";
++    return false;
++  }
++
++
++  std::vector<int8_t> output(static_cast<size_t>(output_count));
++
++
++  if (!output.empty()) {
++    mem.read(debug_mailbox_addr + kOutputOffset,
++             output.size(), output.data());
++  }
++
++
++  std::ofstream file(debug_mailbox_file);
++
++
++  if (!file) {
++    std::cerr << "ERROR: cannot open debug mailbox output file: "
++              << debug_mailbox_file << "\n";
++    return false;
++  }
++
++
++  file << "magic=0x" << std::hex << magic << std::dec << "\n";
++  file << "status=" << status << "\n";
++  file << "stage=" << stage << "\n";
++  file << "error_code=" << error_code << "\n";
++  file << "top1=" << top1 << "\n";
++  file << "output_count=" << output_count << "\n";
++  file << "output=\n";
++
++
++  for (size_t i = 0; i < output.size(); ++i) {
++    if (i != 0)
++      file << ",";
++    file << static_cast<int>(output[i]);
++  }
++
++
++  file << "\n";
++
++
++  if (!file) {
++    std::cerr << "ERROR: failed while writing debug mailbox output\n";
++    return false;
++  }
++
++
++  std::cerr << "Debug mailbox dumped to: "
++            << debug_mailbox_file << "\n";
++
++
++  return true;
++}
++
++
+ bool htif_t::done()
+ {
+   return stopped;
+@@ -385,6 +492,11 @@ void htif_t::parse_arguments(int argc, char ** argv)
+       case HTIF_LONG_OPTIONS_OPTIND + 7:
+         symbol_elfs.push_back(optarg);
+         break;
++
++      case HTIF_LONG_OPTIONS_OPTIND + 8:
++        debug_mailbox_file = optarg;
++        break;
++
+       case '?':
+         if (!opterr)
+           break;
+@@ -431,6 +543,12 @@ void htif_t::parse_arguments(int argc, char ** argv)
+           c = HTIF_LONG_OPTIONS_OPTIND + 7;
+           optarg = optarg + 12;
+         }
++
++        else if (arg.starts_with("+dump-debug-mailbox=")) {
++          c = HTIF_LONG_OPTIONS_OPTIND + 8;
++          optarg = optarg + 20;
++        }
++
+         else if (arg.starts_with("+permissive-off")) {
+           if (opterr)
+             throw std::invalid_argument("Found +permissive-off when not parsing permissively");
+diff --git a/fesvr/htif.h b/fesvr/htif.h
+index 072b76e6..ed0d7eba 100644
+--- a/fesvr/htif.h
++++ b/fesvr/htif.h
+@@ -12,6 +12,7 @@
+ #include <map>
+ #include <vector>
+ #include <cassert>
++#include <string>
+
+ class htif_t : public chunked_memif_t
+ {
+@@ -88,6 +89,9 @@ class htif_t : public chunked_memif_t
+   void parse_arguments(int argc, char ** argv);
+   void register_devices();
+   void usage(const char * program_name);
++
++  bool dump_debug_mailbox();
++
+   unsigned int expected_xlen = 0;
+   const reg_t load_offset = DRAM_BASE;
+   memif_t mem;
+@@ -101,6 +105,10 @@ class htif_t : public chunked_memif_t
+   addr_t sig_len; // torture
+   addr_t tohost_addr;
+   addr_t fromhost_addr;
++
++  addr_t debug_mailbox_addr;
++  std::string debug_mailbox_file;
++
+   // Set to a value by htif_exit() when the simulation should exit.
+   std::optional<int> exitcode;
+   bool stopped;
+@@ -142,6 +150,8 @@ class htif_t : public chunked_memif_t
+        +payload=PATH\n\
+       --symbol-elf=PATH    Populate the symbol table with the ELF file at PATH\n\
+        +symbol-elf=PATH\n\
++       --dump-debug-mailbox=FILE  Dump debug mailbox when simulation exits\n\
++       +dump-debug-mailbox=FILE\n\
+ \n\
+ HOST OPTIONS (currently unsupported)\n\
+       --disk=DISK          Add DISK device. Use a ramdisk since this isn't\n\
+@@ -162,6 +172,7 @@ TARGET (RISC-V BINARY) OPTIONS\n\
+ {"signature-granularity",    required_argument, 0, HTIF_LONG_OPTIONS_OPTIND + 5 },     \
+ {"target-argument",          required_argument, 0, HTIF_LONG_OPTIONS_OPTIND + 6 },     \
+ {"symbol-elf",               required_argument, 0, HTIF_LONG_OPTIONS_OPTIND + 7 },     \
++{"dump-debug-mailbox",       required_argument, 0, HTIF_LONG_OPTIONS_OPTIND + 8 },     \
+ {0, 0, 0, 0}
+
+ #endif // __HTIF_H
+diff --git a/riscv/encoding.h b/riscv/encoding.h
+index 433bfe7d..a9f738dc 100644
+--- a/riscv/encoding.h
++++ b/riscv/encoding.h
+@@ -1611,6 +1611,13 @@
+ #define MASK_MSLTU 0xfe00707f
+ #define MATCH_MUL 0x2000033
+ #define MASK_MUL 0xfe00707f
++
++#define MATCH_XQMAC8 0x0000000B
++#define MASK_XQMAC8 0x0600707F
++
++#define MATCH_XREQUANT 0x0200000B
++#define MASK_XREQUANT  0x0600707F
++
+ #define MATCH_MUL_H00 0x8200303b
+ #define MASK_MUL_H00 0xfe00707f
+ #define MATCH_MUL_H01 0x9200103b
+@@ -5005,6 +5012,10 @@ DECLARE_INSN(msettn, MATCH_MSETTN, MASK_MSETTN)
+ DECLARE_INSN(mslt, MATCH_MSLT, MASK_MSLT)
+ DECLARE_INSN(msltu, MATCH_MSLTU, MASK_MSLTU)
+ DECLARE_INSN(mul, MATCH_MUL, MASK_MUL)
++
++DECLARE_INSN(xqmac8, MATCH_XQMAC8, MASK_XQMAC8)
++DECLARE_INSN(xrequant, MATCH_XREQUANT, MASK_XREQUANT)
++
+ DECLARE_INSN(mul_h00, MATCH_MUL_H00, MASK_MUL_H00)
+ DECLARE_INSN(mul_h01, MATCH_MUL_H01, MASK_MUL_H01)
+ DECLARE_INSN(mul_h11, MATCH_MUL_H11, MASK_MUL_H11)
+diff --git a/riscv/insns/xqmac8.h b/riscv/insns/xqmac8.h
+new file mode 100644
+index 00000000..47c1a3d1
+--- /dev/null
++++ b/riscv/insns/xqmac8.h
+@@ -0,0 +1,42 @@
++// Read all source registers before writing the destination.
++//
++// rs1: 8 packed signed INT8 activations.
++// rs2: 8 packed signed INT8 weights.
++// rs3: independent 64-bit accumulator source.
++// rd : independent 64-bit destination.
++
++
++reg_t a = RS1;
++reg_t b = RS2;
++reg_t acc = RS3;
++
++
++// Process 8 pairs of signed INT8 values.
++for (int i = 0; i < 8; i++) {
++  uint8_t a_lane = (a >> (8 * i)) & 0xFF;
++  uint8_t b_lane = (b >> (8 * i)) & 0xFF;
++
++
++  // Sign-extend each INT8 value.
++  int64_t ai = (a_lane & 0x80)
++      ? (int64_t)a_lane - 256
++      : (int64_t)a_lane;
++
++
++  int64_t bi = (b_lane & 0x80)
++      ? (int64_t)b_lane - 256
++      : (int64_t)b_lane;
++
++
++  // Signed multiplication.
++  int64_t product = ai * bi;
++
++
++  // Unsigned addition provides modulo-2^64 behavior.
++  acc += (reg_t)product;
++}
++
++
++// Write the result to rd.
++// The original rs3 value is not modified unless rd aliases rs3.
++WRITE_RD(acc);
+diff --git a/riscv/insns/xrequant.h b/riscv/insns/xrequant.h
+new file mode 100644
+index 00000000..862f772a
+--- /dev/null
++++ b/riscv/insns/xrequant.h
+@@ -0,0 +1,186 @@
++
++
++//
++// XREQUANT: TFLM int32_t MultiplyByQuantizedMultiplier
++//
++// rd  = MultiplyByQuantizedMultiplier(rs1, rs2, rs3)
++//
++// rs1 = signed 32-bit accumulator
++// rs2 = signed 32-bit quantized_multiplier
++// rs3 = signed 32-bit shift
++//
++// rd  = sign-extended signed 32-bit result
++//
++
++
++// Convert a 32-bit two's-complement bit pattern to int32_t.
++auto to_i32 = [](uint32_t bits) -> int32_t {
++  if (bits <= 0x7FFFFFFFU) {
++    return (int32_t)bits;
++  }
++
++
++  return -1 - (int32_t)(0xFFFFFFFFU - bits);
++};
++
++
++// Arithmetic right shift for signed 32-bit values.
++auto asr32 = [&](int32_t value, unsigned int shift) -> int32_t {
++  if (shift == 0) {
++    return value;
++  }
++
++
++  uint32_t bits = (uint32_t)value;
++  uint32_t shifted = bits >> shift;
++
++
++  if (value < 0) {
++    shifted |= 0xFFFFFFFFU << (32 - shift);
++  }
++
++
++  return to_i32(shifted);
++};
++
++
++// SaturatingRoundingDoublingHighMul from gemmlowp.
++auto srdhm = [](int32_t a, int32_t b) -> int32_t {
++  if (a == INT32_MIN && b == INT32_MIN) {
++    return INT32_MAX;
++  }
++
++
++  int64_t product = (int64_t)a * (int64_t)b;
++
++
++  int64_t nudge = (product >= 0)
++      ? ((int64_t)1 << 30)
++      : (1 - ((int64_t)1 << 30));
++
++
++  int64_t result = (product + nudge) / ((int64_t)1 << 31);
++
++
++  return (int32_t)result;
++};
++
++
++// RoundingDivideByPOT from gemmlowp.
++auto rdbpot = [&](int32_t value, unsigned int exponent) -> int32_t {
++  if (exponent == 0) {
++    return value;
++  }
++
++
++  uint32_t mask = (1U << exponent) - 1U;
++  uint32_t remainder = ((uint32_t)value) & mask;
++
++
++  int32_t threshold =
++      (int32_t)(mask >> 1) + (value < 0 ? 1 : 0);
++
++
++  int32_t base = asr32(value, exponent);
++
++
++  return base + (remainder > (uint32_t)threshold ? 1 : 0);
++};
++
++
++// Read the lower 32 bits of each source register.
++const int32_t x = to_i32((uint32_t)RS1);
++const int32_t quantized_multiplier = to_i32((uint32_t)RS2);
++const int32_t shift = to_i32((uint32_t)RS3);
++
++
++// TFLM quantization constraints.
++require(quantized_multiplier >= 0);
++require(shift >= -31 && shift <= 30);
++
++
++int32_t result;
++
++
++#ifdef XREQUANT_SINGLE_ROUNDING
++
++
++//
++// TFLITE_SINGLE_ROUNDING
++//
++// total_shift = 31 - shift
++// result = (x * quantized_multiplier + round) >> total_shift
++//
++
++
++const int64_t total_shift = 31 - shift;
++
++
++const int64_t round =
++    (int64_t)1 << (total_shift - 1);
++
++
++const int64_t product =
++    (int64_t)x * (int64_t)quantized_multiplier;
++
++
++const int64_t rounded = product + round;
++
++
++// Arithmetic right shift implemented explicitly.
++uint64_t shifted = ((uint64_t)rounded) >> total_shift;
++
++
++if (rounded < 0) {
++  shifted |= UINT64_MAX << (64 - total_shift);
++}
++
++
++result = to_i32((uint32_t)shifted);
++
++
++#else
++
++
++//
++// TFLM double-rounding
++//
++// left_shift  = max(shift, 0)
++// right_shift = max(-shift, 0)
++//
++// result = RoundingDivideByPOT(
++//              SaturatingRoundingDoublingHighMul(
++//                  x * (1 << left_shift),
++//                  quantized_multiplier),
++//              right_shift)
++//
++
++
++const unsigned int left_shift =
++    (shift > 0) ? (unsigned int)shift : 0U;
++
++
++const unsigned int right_shift =
++    (shift > 0) ? 0U : (unsigned int)(-shift);
++
++
++// Reproduce the 32-bit left-shift bit pattern.
++const uint32_t scaled_bits =
++    ((uint32_t)x) << left_shift;
++
++
++const int32_t scaled_x = to_i32(scaled_bits);
++
++
++const int32_t high_mul =
++    srdhm(scaled_x, quantized_multiplier);
++
++
++result = rdbpot(high_mul, right_shift);
++
++
++#endif
++
++
++// Write the signed 32-bit result to the destination register.
++WRITE_RD((reg_t)(int64_t)result);
+diff --git a/riscv/riscv.mk.in b/riscv/riscv.mk.in
+index df29533a..77c97f22 100644
+--- a/riscv/riscv.mk.in
++++ b/riscv/riscv.mk.in
+@@ -1810,12 +1810,21 @@ riscv_insn_ext_p = \
+ 	pnclipup_h \
+ 	pnclipup_w \
+
++
++riscv_insn_ext_xqmac8 = \
++	xqmac8
++
++riscv_insn_ext_xrequant = \
++	xrequant
++
+ riscv_insn_list = \
+ 	$(riscv_insn_ext_i) \
+ 	$(riscv_insn_ext_c) \
+ 	$(riscv_insn_ext_f) \
+ 	$(riscv_insn_ext_d) \
+ 	$(riscv_insn_ext_m) \
++	$(riscv_insn_ext_xqmac8) \
++	$(riscv_insn_ext_xrequant) \
+ 	$(riscv_insn_ext_b) \
+ 	$(riscv_insn_ext_a) \
+ 	$(if $(HAVE_INT128),$(riscv_insn_ext_v),) \
+diff --git a/spike_main/spike.cc b/spike_main/spike.cc
+index 34843d70..a6545894 100644
+--- a/spike_main/spike.cc
++++ b/spike_main/spike.cc
+@@ -487,9 +487,21 @@ int main(int argc, char** argv)
+     instructions = strtoull(s, 0, 0);
+   });
+
++  std::string debug_mailbox_file;
++  parser.option(0, "dump-debug-mailbox", 1, [&] (const char* s){
++    debug_mailbox_file = s;
++  });
++
+   auto argv1 = parser.parse(argv);
+   std::vector<std::string> htif_args(argv1, (const char*const*)argv + argc);
+
++  if (!debug_mailbox_file.empty()) {
++    htif_args.insert(
++        htif_args.begin(),
++        "+dump-debug-mailbox=" + debug_mailbox_file
++    );
++  }
++
+   if (!*argv1)
+     help();

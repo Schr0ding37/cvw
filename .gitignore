@@ -167,6 +167,7 @@ examples/C/sum/sum
 examples/C/sum_mixed/sum_mixed
 examples/C/hello/hello
 examples/C/gpio/gpio
+/**/tflite-micro
 examples/asm/sumtest/sumtest
 examples/asm/example/example
 examples/asm/trap/trap

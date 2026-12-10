@@ -18,24 +18,44 @@
 ################################################################################################
 
 SPIKE_VERSION=5a760667bf0d0ab893173b9eeff9c109c8d7dd9a # Last commit as of October 16, 2026
+SPIKE_PATCH_VERSION=1
 
 set -e # break on error
 # If run standalone, check environment. Otherwise, use info from main install script
 if [ -z "$FAMILY" ]; then
     dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    WALLY="$(dirname $(dirname "$dir"))"
+    WALLY="$(dirname "$(dirname "$dir")")"
     export WALLY
     source "${dir}"/../wally-environment-check.sh
 fi
+
+SPIKE_PATCH="$WALLY/bin/installation/patches/spike-custom-extensions-and-mailbox.patch"
+
 
 # Spike (https://github.com/riscv-software-src/riscv-isa-sim)
 # Spike is a reference model for RISC-V. It is a functional simulator that can be used to run RISC-V programs.
 section_header "Installing/Updating SPIKE"
 STATUS="spike"
 cd "$RISCV"
-if check_tool_version $SPIKE_VERSION; then
+if check_tool_version "$SPIKE_VERSION" || \
+   [ ! -f "$RISCV/versions/spike-custom-patch.version" ] || \
+     [ "$(cat "$RISCV/versions/spike-custom-patch.version")" != "$SPIKE_PATCH_VERSION" ]; then
     git_checkout "riscv-isa-sim" "https://github.com/riscv-software-src/riscv-isa-sim" "$SPIKE_VERSION"
     cd "$RISCV"/riscv-isa-sim
+    # Apply CVW custom Spike extensions and debug mailbox patch
+    if [ ! -f "$SPIKE_PATCH" ]; then
+        echo -e "${ERROR_COLOR}Spike custom patch not found: $SPIKE_PATCH${ENDC}"
+        exit 1
+    fi
+
+    if ! git apply --check "$SPIKE_PATCH"; then
+        echo -e "${ERROR_COLOR}Failed to apply CVW custom Spike patch.${ENDC}"
+        exit 1
+    fi
+
+    git apply "$SPIKE_PATCH"
+    echo "Applied CVW custom Spike patch."
+
     mkdir -p build
     cd build
     ../configure --prefix="$RISCV"
@@ -45,6 +65,7 @@ if check_tool_version $SPIKE_VERSION; then
         cd "$RISCV"
         rm -rf riscv-isa-sim
     fi
+    echo "$SPIKE_PATCH_VERSION" > "$RISCV"/versions/spike-custom-patch.version # Record installed version
     echo "$SPIKE_VERSION" > "$RISCV"/versions/$STATUS.version # Record installed version
     echo -e "${SUCCESS_COLOR}Spike successfully installed/updated!${ENDC}"
 else
