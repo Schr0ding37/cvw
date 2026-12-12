@@ -18,7 +18,7 @@
 ################################################################################################
 
 SPIKE_VERSION=5a760667bf0d0ab893173b9eeff9c109c8d7dd9a # Last commit as of October 16, 2026
-SPIKE_PATCH_VERSION=1
+SPIKE_PATCH_VERSION=2
 
 set -e # break on error
 # If run standalone, check environment. Otherwise, use info from main install script

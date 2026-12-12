@@ -1,42 +1,50 @@
 diff --git a/fesvr/htif.cc b/fesvr/htif.cc
-index ac5d8f54..032ffdf3 100644
+index ac5d8f54..bd50492d 100644
 --- a/fesvr/htif.cc
 +++ b/fesvr/htif.cc
-@@ -55,7 +55,7 @@ static void handle_signal(int sig)
-
+@@ -55,7 +55,8 @@ static void handle_signal(int sig)
+ 
  htif_t::htif_t()
    : mem(this), entry(DRAM_BASE), sig_addr(0), sig_len(0),
 -    tohost_addr(0), fromhost_addr(0), stopped(false),
-+    tohost_addr(0), fromhost_addr(0), debug_mailbox_addr(0), stopped(false),
++    tohost_addr(0), fromhost_addr(0), debug_mailbox_addr(0), 
++    profile_mailbox_addr(0), stopped(false),
      syscall_proxy(this)
  {
    signal(SIGINT, &handle_signal);
-@@ -207,6 +207,11 @@ void htif_t::load_symbols(std::map<std::string, uint64_t>& symbols)
+@@ -207,6 +208,16 @@ void htif_t::load_symbols(std::map<std::string, uint64_t>& symbols)
      fprintf(stderr, "warning: tohost and fromhost symbols not in ELF; can't communicate with target\n");
    }
-
+ 
 +  if (symbols.count("debug_mailbox")) {
 +    debug_mailbox_addr = symbols["debug_mailbox"];
 +  }
++
++  if (symbols.count("__profile_mailbox")) {
++    profile_mailbox_addr = symbols["__profile_mailbox"];
++  }
++
 +
 +
    for (auto i : symbols) {
      auto it = addr2symbol.find(i.second);
      if ( it == addr2symbol.end())
-@@ -330,11 +335,113 @@ int htif_t::run()
+@@ -330,11 +341,222 @@ int htif_t::run()
      }
    }
-
-+  bool dump_ok = dump_debug_mailbox();
+ 
++  bool debug_dump_ok = dump_debug_mailbox();
++  bool profile_dump_ok = dump_profile_mailbox();
 +
    stop();
-
-+  if (!dump_ok)
+ 
++  if (!debug_dump_ok || !profile_dump_ok)
 +    return 1;
++
 +
    return exit_code();
  }
-
+ 
 +bool htif_t::dump_debug_mailbox()
 +{
 +  if (debug_mailbox_file.empty())
@@ -133,11 +141,118 @@ index ac5d8f54..032ffdf3 100644
 +  return true;
 +}
 +
++bool htif_t::dump_profile_mailbox()
++{
++  if (profile_mailbox_file.empty())
++    return true;
++
++  if (profile_mailbox_addr == 0) {
++    std::cerr << "ERROR: __profile_mailbox symbol not found in ELF\n";
++    return false;
++  }
++
++  constexpr uint64_t kProfileMagic = 0x5052464C4F473031ULL;
++  constexpr uint64_t kEventOffset = 24;
++  constexpr uint64_t kEventSize = 8;
++  constexpr uint64_t kMaxCapacity = 2048;
++
++  auto read64 = [this](addr_t offset) {
++    return from_target(
++        mem.read_uint64(profile_mailbox_addr + offset)
++    );
++  };
++
++  const uint64_t magic = read64(0);
++  const uint64_t event_count = read64(8);
++  const uint64_t capacity = read64(16);
++
++  if (magic != kProfileMagic) {
++    std::cerr << "ERROR: invalid profile mailbox magic: 0x"
++              << std::hex << magic << std::dec << "\n";
++    return false;
++  }
++
++  if (capacity == 0 || capacity > kMaxCapacity) {
++    std::cerr << "ERROR: invalid profile mailbox capacity: "
++              << capacity << "\n";
++    return false;
++  }
++
++  if (event_count > capacity) {
++    std::cerr << "ERROR: profile event count exceeds capacity: "
++              << event_count << " > " << capacity << "\n";
++    return false;
++  }
++
++  std::ofstream file(profile_mailbox_file);
++
++  if (!file) {
++    std::cerr << "ERROR: cannot open profile mailbox output file: "
++              << profile_mailbox_file << "\n";
++    return false;
++  }
++
++  file << "sequence,subgraph_id,operator_id,builtin_code,event\n";
++
++  for (uint64_t i = 0; i < event_count; i++) {
++    const uint64_t packed = read64(kEventOffset + i * kEventSize);
++
++    const uint8_t event_type =
++        static_cast<uint8_t>(packed & 0xFF);
++
++    const uint32_t subgraph_id =
++        static_cast<uint32_t>((packed >> 8) & 0xFF);
++
++    const uint32_t operator_id =
++        static_cast<uint32_t>((packed >> 16) & 0xFFFF);
++
++    const int32_t builtin_code =
++        static_cast<int32_t>(
++            static_cast<uint32_t>(packed >> 32)
++        );
++
++    const char* event_name = nullptr;
++
++    if (event_type == 1) {
++      event_name = "BEGIN";
++    } else if (event_type == 2) {
++      event_name = "END";
++    } else {
++      std::cerr << "ERROR: invalid profiling event type "
++                << static_cast<unsigned int>(event_type)
++                << " at sequence " << i << "\n";
++      return false;
++    }
++
++    file << i << ","
++         << subgraph_id << ","
++         << operator_id << ","
++         << builtin_code << ","
++         << event_name << "\n";
++  }
++
++  if (!file) {
++    std::cerr << "ERROR: failed while writing profile mailbox CSV\n";
++    return false;
++  }
++
++  if (event_count == 0) {
++    std::cerr << "WARNING: profile mailbox contains no events\n";
++  }
++
++  std::cerr << "Profile mailbox dumped: "
++            << profile_mailbox_file
++            << " (" << event_count << " events)\n";
++
++  return true;
++}
++
++
 +
  bool htif_t::done()
  {
    return stopped;
-@@ -385,6 +492,11 @@ void htif_t::parse_arguments(int argc, char ** argv)
+@@ -385,6 +607,15 @@ void htif_t::parse_arguments(int argc, char ** argv)
        case HTIF_LONG_OPTIONS_OPTIND + 7:
          symbol_elfs.push_back(optarg);
          break;
@@ -145,11 +260,15 @@ index ac5d8f54..032ffdf3 100644
 +      case HTIF_LONG_OPTIONS_OPTIND + 8:
 +        debug_mailbox_file = optarg;
 +        break;
++      
++      case HTIF_LONG_OPTIONS_OPTIND + 9:
++        profile_mailbox_file = optarg;
++        break;
 +
        case '?':
          if (!opterr)
            break;
-@@ -431,6 +543,12 @@ void htif_t::parse_arguments(int argc, char ** argv)
+@@ -431,6 +662,18 @@ void htif_t::parse_arguments(int argc, char ** argv)
            c = HTIF_LONG_OPTIONS_OPTIND + 7;
            optarg = optarg + 12;
          }
@@ -159,11 +278,17 @@ index ac5d8f54..032ffdf3 100644
 +          optarg = optarg + 20;
 +        }
 +
++        else if (arg.starts_with("+dump-profile-mailbox=")) {
++          c = HTIF_LONG_OPTIONS_OPTIND + 9;
++          optarg = optarg + 22;
++        }
++
++
          else if (arg.starts_with("+permissive-off")) {
            if (opterr)
              throw std::invalid_argument("Found +permissive-off when not parsing permissively");
 diff --git a/fesvr/htif.h b/fesvr/htif.h
-index 072b76e6..ed0d7eba 100644
+index 072b76e6..df76303a 100644
 --- a/fesvr/htif.h
 +++ b/fesvr/htif.h
 @@ -12,6 +12,7 @@
@@ -171,20 +296,21 @@ index 072b76e6..ed0d7eba 100644
  #include <vector>
  #include <cassert>
 +#include <string>
-
+ 
  class htif_t : public chunked_memif_t
  {
-@@ -88,6 +89,9 @@ class htif_t : public chunked_memif_t
+@@ -88,6 +89,10 @@ class htif_t : public chunked_memif_t
    void parse_arguments(int argc, char ** argv);
    void register_devices();
    void usage(const char * program_name);
 +
 +  bool dump_debug_mailbox();
++  bool dump_profile_mailbox();
 +
    unsigned int expected_xlen = 0;
    const reg_t load_offset = DRAM_BASE;
    memif_t mem;
-@@ -101,6 +105,10 @@ class htif_t : public chunked_memif_t
+@@ -101,6 +106,13 @@ class htif_t : public chunked_memif_t
    addr_t sig_len; // torture
    addr_t tohost_addr;
    addr_t fromhost_addr;
@@ -192,10 +318,13 @@ index 072b76e6..ed0d7eba 100644
 +  addr_t debug_mailbox_addr;
 +  std::string debug_mailbox_file;
 +
++  addr_t profile_mailbox_addr;
++  std::string profile_mailbox_file;
++
    // Set to a value by htif_exit() when the simulation should exit.
    std::optional<int> exitcode;
    bool stopped;
-@@ -142,6 +150,8 @@ class htif_t : public chunked_memif_t
+@@ -142,6 +154,8 @@ class htif_t : public chunked_memif_t
         +payload=PATH\n\
        --symbol-elf=PATH    Populate the symbol table with the ELF file at PATH\n\
         +symbol-elf=PATH\n\
@@ -204,13 +333,14 @@ index 072b76e6..ed0d7eba 100644
  \n\
  HOST OPTIONS (currently unsupported)\n\
        --disk=DISK          Add DISK device. Use a ramdisk since this isn't\n\
-@@ -162,6 +172,7 @@ TARGET (RISC-V BINARY) OPTIONS\n\
+@@ -162,6 +176,8 @@ TARGET (RISC-V BINARY) OPTIONS\n\
  {"signature-granularity",    required_argument, 0, HTIF_LONG_OPTIONS_OPTIND + 5 },     \
  {"target-argument",          required_argument, 0, HTIF_LONG_OPTIONS_OPTIND + 6 },     \
  {"symbol-elf",               required_argument, 0, HTIF_LONG_OPTIONS_OPTIND + 7 },     \
 +{"dump-debug-mailbox",       required_argument, 0, HTIF_LONG_OPTIONS_OPTIND + 8 },     \
++{"dump-profile-mailbox",     required_argument, 0, HTIF_LONG_OPTIONS_OPTIND + 9 },     \
  {0, 0, 0, 0}
-
+ 
  #endif // __HTIF_H
 diff --git a/riscv/encoding.h b/riscv/encoding.h
 index 433bfe7d..a9f738dc 100644
@@ -488,7 +618,7 @@ index df29533a..77c97f22 100644
 @@ -1810,12 +1810,21 @@ riscv_insn_ext_p = \
  	pnclipup_h \
  	pnclipup_w \
-
+ 
 +
 +riscv_insn_ext_xqmac8 = \
 +	xqmac8
@@ -508,21 +638,27 @@ index df29533a..77c97f22 100644
  	$(riscv_insn_ext_a) \
  	$(if $(HAVE_INT128),$(riscv_insn_ext_v),) \
 diff --git a/spike_main/spike.cc b/spike_main/spike.cc
-index 34843d70..a6545894 100644
+index 34843d70..ddee9eb4 100644
 --- a/spike_main/spike.cc
 +++ b/spike_main/spike.cc
-@@ -487,9 +487,21 @@ int main(int argc, char** argv)
+@@ -487,9 +487,35 @@ int main(int argc, char** argv)
      instructions = strtoull(s, 0, 0);
    });
-
+ 
 +  std::string debug_mailbox_file;
 +  parser.option(0, "dump-debug-mailbox", 1, [&] (const char* s){
 +    debug_mailbox_file = s;
 +  });
 +
++  std::string profile_mailbox_file;
++  parser.option(0, "dump-profile-mailbox", 1, [&] (const char* s){
++    profile_mailbox_file = s;
++  });
++
++
    auto argv1 = parser.parse(argv);
    std::vector<std::string> htif_args(argv1, (const char*const*)argv + argc);
-
+ 
 +  if (!debug_mailbox_file.empty()) {
 +    htif_args.insert(
 +        htif_args.begin(),
@@ -530,5 +666,14 @@ index 34843d70..a6545894 100644
 +    );
 +  }
 +
++  if (!profile_mailbox_file.empty()) {
++    htif_args.insert(
++        htif_args.begin(),
++        "+dump-profile-mailbox=" + profile_mailbox_file
++    );
++  }
++
++
    if (!*argv1)
      help();
+ 

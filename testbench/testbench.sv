@@ -232,6 +232,46 @@ module testbench;
 
   string  elffilename, memfilename, bootmemfilename, uartoutfilename;
   logic [P.XLEN-1:0] tohost_addr, begin_signature_addr; // for the test being run; 0 if it lacks the symbol
+  logic [P.XLEN-1:0] profile_mailbox_addr;
+
+  logic [63:0] profile_cycles;
+  logic [63:0] profile_instret;
+
+  logic profile_event_pending;
+  logic [63:0] profile_pending_data;
+
+  logic [63:0] profile_begin_cycle;
+  logic [63:0] profile_begin_instret;
+  logic profile_begin_valid;
+
+  integer profile_invocation_count;
+  integer profile_summary_count;
+
+  integer profile_builtin_codes [0:255];
+  integer profile_execution_counts [0:255];
+  logic [63:0] profile_total_cycles [0:255];
+  logic [63:0] profile_total_instret [0:255];
+
+  integer profile_subgraph_ids [0:1023];
+  integer profile_operator_ids [0:1023];
+  integer profile_invocation_builtin_codes [0:1023];
+  logic [63:0] profile_invocation_cycles [0:1023];
+  logic [63:0] profile_invocation_instret [0:1023];
+
+  integer profile_summary_fd;
+  integer profile_invocation_fd;
+  integer profile_i;
+  integer profile_j;
+  integer profile_match;
+  integer profile_builtin_code;
+  integer profile_event_type;
+  integer profile_subgraph_id;
+  integer profile_operator_id;
+
+  string profile_summary_file;
+  string profile_invocation_file;
+
+
   integer uartoutfile;
 
 
@@ -329,8 +369,22 @@ module testbench;
       if (TEST == "buildroot" | TEST == "fpga") begin
         tohost_addr = 0;
         begin_signature_addr = 0;
-      end else
-        findSymbols(ProgramAddrMapFile, ProgramLabelMapFile, tohost_addr, begin_signature_addr);
+        profile_mailbox_addr = 0;
+      end else begin
+        findSymbols(
+            ProgramAddrMapFile,
+            ProgramLabelMapFile,
+            tohost_addr,
+            begin_signature_addr,
+            profile_mailbox_addr
+        );
+      end
+
+      $display(
+          "PROFILE INIT: mailbox_addr=0x%0h",
+          profile_mailbox_addr
+      );
+
       // Open UART log file if enabled (buildroot defaults to on, override with +UART_LOG=1)
       if (UART_LOG) begin
         uartoutfilename = UART_LOG_FILE;
@@ -636,6 +690,265 @@ module testbench;
     end
   end
 
+  // ============================================================
+  // Per-operator profiling counters
+  // ============================================================
+
+  always @(posedge clk) begin
+      if (reset) begin
+          profile_cycles <= 0;
+          profile_instret <= 0;
+      end else begin
+          profile_cycles <= profile_cycles + 1;
+
+          if (dut.core.InstrValidM &&
+              ~dut.core.StallW &&
+              ~dut.core.FlushW)
+              profile_instret <= profile_instret + 1;
+      end
+  end
+
+  // ============================================================
+  // Profiling event monitor
+  // ============================================================
+
+  always @(posedge clk) begin
+      if (reset || SelectTest) begin
+          profile_event_pending <= 0;
+          profile_pending_data <= 0;
+      end else begin
+          profile_event_pending <= 0;
+
+          if (profile_mailbox_addr != 0 &&
+              dut.core.InstrValidM &&
+              ~dut.core.StallW &&
+              ~dut.core.FlushW &&
+              dut.core.MemRWM[0] &&
+              dut.core.ieu.Funct3M == 3'b011 &&
+              dut.core.lsu.IEUAdrM >= profile_mailbox_addr + 24 &&
+              dut.core.lsu.IEUAdrM < profile_mailbox_addr + 24 + 2048*8) begin
+
+              profile_event_pending <= 1;
+              profile_pending_data <= dut.core.WriteDataM;
+              $display(
+                  "PROFILE CAPTURE: addr=0x%0h data=0x%0h cycle=%0d instret=%0d",
+                  dut.core.lsu.IEUAdrM,
+                  dut.core.WriteDataM,
+                  profile_cycles,
+                  profile_instret
+              );
+
+
+
+          end
+      end
+  end
+
+  // ============================================================
+  // Profiling event processing
+  // ============================================================
+
+  initial begin
+      profile_invocation_count = 0;
+      profile_summary_count = 0;
+      profile_begin_valid = 0;
+
+      profile_summary_file = "profile_summary.csv";
+      profile_invocation_file = "profile_invocations.csv";
+
+      void'($value$plusargs(
+          "PROFILE_SUMMARY=%s", profile_summary_file
+      ));
+
+      void'($value$plusargs(
+          "PROFILE_INVOCATIONS=%s", profile_invocation_file
+      ));
+  end
+
+  always @(negedge clk) begin
+      if (reset || SelectTest) begin
+          profile_invocation_count = 0;
+          profile_summary_count = 0;
+          profile_begin_valid = 0;
+      end else if (profile_event_pending) begin
+
+          profile_event_type = profile_pending_data[7:0];
+          profile_subgraph_id = profile_pending_data[15:8];
+          profile_operator_id = profile_pending_data[31:16];
+          profile_builtin_code = profile_pending_data[63:32];
+
+          if (profile_event_type == 1) begin
+              profile_begin_cycle = profile_cycles;
+              profile_begin_instret = profile_instret;
+              profile_begin_valid = 1;
+          end
+
+          else if (profile_event_type == 2) begin
+              if (!profile_begin_valid) begin
+                  $display(
+                      "PROFILE ERROR: END without BEGIN: subgraph=%0d operator=%0d",
+                      profile_subgraph_id,
+                      profile_operator_id
+                  );
+              end else if (profile_invocation_count < 1024) begin
+
+                  profile_invocation_cycles[profile_invocation_count] =
+                      profile_cycles - profile_begin_cycle;
+
+                  profile_invocation_instret[profile_invocation_count] =
+                      profile_instret - profile_begin_instret;
+
+                  profile_subgraph_ids[profile_invocation_count] =
+                      profile_subgraph_id;
+
+                  profile_operator_ids[profile_invocation_count] =
+                      profile_operator_id;
+
+                  profile_invocation_builtin_codes[profile_invocation_count] =
+                      profile_builtin_code;
+
+                  profile_invocation_count =
+                      profile_invocation_count + 1;
+
+                  // Find or create summary entry.
+                  profile_match = -1;
+
+                  for (profile_i = 0;
+                      profile_i < profile_summary_count;
+                      profile_i = profile_i + 1) begin
+
+                      if (profile_builtin_codes[profile_i] ==
+                          profile_builtin_code)
+                          profile_match = profile_i;
+                  end
+
+                  if (profile_match == -1 &&
+                      profile_summary_count < 256) begin
+
+                      profile_match = profile_summary_count;
+
+                      profile_builtin_codes[profile_match] =
+                          profile_builtin_code;
+
+                      profile_execution_counts[profile_match] = 0;
+                      profile_total_cycles[profile_match] = 0;
+                      profile_total_instret[profile_match] = 0;
+
+                      profile_summary_count =
+                          profile_summary_count + 1;
+                  end
+
+                  if (profile_match >= 0) begin
+                      profile_execution_counts[profile_match] =
+                          profile_execution_counts[profile_match] + 1;
+
+                      profile_total_cycles[profile_match] =
+                          profile_total_cycles[profile_match] +
+                          profile_invocation_cycles[profile_invocation_count-1];
+
+                      profile_total_instret[profile_match] =
+                          profile_total_instret[profile_match] +
+                          profile_invocation_instret[profile_invocation_count-1];
+                  end
+
+                  profile_begin_valid = 0;
+              end
+          end
+          $display(
+              "PROFILE EVENT: type=%0d subgraph=%0d operator=%0d builtin=%0d",
+              profile_event_type,
+              profile_subgraph_id,
+              profile_operator_id,
+              profile_builtin_code
+          );
+
+
+      end
+  end
+
+  // ============================================================
+  // Profiling CSV output
+  // ============================================================
+
+  always @(posedge clk) begin
+       if (EndTest) begin
+          $display(
+              "PROFILE ENDTEST: mailbox=0x%0h invocations=%0d operator_types=%0d",
+              profile_mailbox_addr,
+              profile_invocation_count,
+              profile_summary_count
+          );
+
+          if (profile_mailbox_addr != 0) begin
+
+
+          profile_summary_fd = $fopen(profile_summary_file, "w");
+          if (profile_summary_fd == 0)
+              $display("PROFILE ERROR: cannot open %s", profile_summary_file);
+
+          if (profile_summary_fd != 0) begin
+              $fwrite(
+                  profile_summary_fd,
+                  "builtin_code,execution_count,total_cycles,total_instructions\n"
+              );
+
+              for (profile_i = 0;
+                  profile_i < profile_summary_count;
+                  profile_i = profile_i + 1) begin
+
+                  $fwrite(
+                      profile_summary_fd,
+                      "%0d,%0d,%0d,%0d\n",
+                      profile_builtin_codes[profile_i],
+                      profile_execution_counts[profile_i],
+                      profile_total_cycles[profile_i],
+                      profile_total_instret[profile_i]
+                  );
+              end
+
+              $fclose(profile_summary_fd);
+          end
+
+          profile_invocation_fd = $fopen(profile_invocation_file, "w");
+          if (profile_invocation_fd == 0)
+              $display("PROFILE ERROR: cannot open %s", profile_invocation_file);
+
+
+          if (profile_invocation_fd != 0) begin
+              $fwrite(
+                  profile_invocation_fd,
+                  "subgraph_id,operator_id,builtin_code,cycles,instructions\n"
+              );
+
+              for (profile_i = 0;
+                  profile_i < profile_invocation_count;
+                  profile_i = profile_i + 1) begin
+
+                  $fwrite(
+                      profile_invocation_fd,
+                      "%0d,%0d,%0d,%0d,%0d\n",
+                      profile_subgraph_ids[profile_i],
+                      profile_operator_ids[profile_i],
+                      profile_invocation_builtin_codes[profile_i],
+                      profile_invocation_cycles[profile_i],
+                      profile_invocation_instret[profile_i]
+                  );
+              end
+
+              $fclose(profile_invocation_fd);
+          end
+
+          $display(
+              "PROFILE: %0d invocations, %0d operator types",
+              profile_invocation_count,
+              profile_summary_count
+          );
+          end
+      end
+  end
+
+
+
   // Termination condition
   // Terminate on
   // 1. jump to self loop (0x0000006f)
@@ -907,23 +1220,49 @@ module testbench;
 
   // Look up, in the label maps built from an ELF's symbol table, where the test reports its result
   // (tohost) and where its signature starts (begin_signature, used by embench); 0 if the ELF lacks one
-  task automatic findSymbols(input string addrFile, labFile, output logic [P.XLEN-1:0] tohost, beginSig);
-    integer addrFD, labFD;
-    longint adr;
-    string  label;
-    tohost = 0;
-    beginSig = 0;
-    addrFD = $fopen(addrFile, "r");
-    labFD = $fopen(labFile, "r");
-    if (addrFD == 0 | labFD == 0)
-      $display("Error: Could not open the label maps %s and %s", addrFile, labFile);
-    else
-      while ($fscanf(addrFD, "%h", adr) == 1 && $fscanf(labFD, "%s", label) == 1)
-        if (label == "tohost") tohost = adr[P.XLEN-1:0];
-        else if (label == "begin_signature") beginSig = adr[P.XLEN-1:0];
-    if (addrFD != 0) $fclose(addrFD);
-    if (labFD != 0) $fclose(labFD);
+  task automatic findSymbols(
+      input string addrFile,
+      input string labFile,
+      output logic [P.XLEN-1:0] tohost,
+      output logic [P.XLEN-1:0] beginSig,
+      output logic [P.XLEN-1:0] profileMailbox
+  );
+      integer addrFD, labFD;
+      longint adr;
+      string label;
+
+      tohost = 0;
+      beginSig = 0;
+      profileMailbox = 0;
+
+      addrFD = $fopen(addrFile, "r");
+      labFD = $fopen(labFile, "r");
+
+      if (addrFD == 0 || labFD == 0) begin
+          $display("Error: Could not open label maps %s and %s",
+                  addrFile, labFile);
+      end else begin
+          while (
+              $fscanf(addrFD, "%h", adr) == 1 &&
+              $fscanf(labFD, "%s", label) == 1
+          ) begin
+              if (label == "tohost")
+                  tohost = adr[P.XLEN-1:0];
+              else if (label == "begin_signature")
+                  beginSig = adr[P.XLEN-1:0];
+              else if (label == "__profile_mailbox")
+                  profileMailbox = adr[P.XLEN-1:0];
+          end
+      end
+
+      if (addrFD != 0) $fclose(addrFD);
+      if (labFD != 0) $fclose(labFD);
+
+      if (profileMailbox != 0)
+          $display("Profiling mailbox: 0x%h", profileMailbox);
   endtask
+
+
 
   /* verilator lint_on WIDTHTRUNC */
   /* verilator lint_on WIDTHEXPAND */
